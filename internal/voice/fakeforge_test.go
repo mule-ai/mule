@@ -39,6 +39,12 @@ type fakeForge struct {
 	ttsCalls int
 	ttsTexts []string // synthesized inputs, arrival order
 	sttCalls int
+	// router mode (universal entrypoint): POST /router/message counts
+	// and the in-flight flag — a routed turn's assistant row lands on
+	// a delay so the caller must genuinely AWAIT the turn (AwaitTurn),
+	// matching the real forge's async agent.
+	routerCalls   int
+	routerPending bool
 	// H6.4 test delays: the agent hop and the TTS hop hold their
 	// responses this long (the barge-in / overlap tests need the
 	// turns to be in flight long enough to stream in-frames).
@@ -109,6 +115,18 @@ func newFakeForge(t *testing.T, activeConv string, replies []string) (*fakeForge
 	mux.HandleFunc("/sessions/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
+		// Router flow: while a routed turn's reply is still in
+		// flight, the oneshot stream must not close (the real forge
+		// streams nothing until turn_end).
+		for i := 0; i < 300; i++ {
+			fg.mu.Lock()
+			pending := fg.routerPending
+			fg.mu.Unlock()
+			if !pending {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		fg.mu.Lock()
 		for _, m := range fg.msgs {
 			if m.Seq > since {
@@ -123,6 +141,44 @@ func newFakeForge(t *testing.T, activeConv string, replies []string) (*fakeForge
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
+	})
+
+	// POST /router/message — the universal entrypoint (project/profile/
+	// intent routing lives in forge): append the user row, report the
+	// routed conversation, and land the "agent" reply on a delay so
+	// AwaitTurn must genuinely wait (the message is dispatched by the
+	// ROUTER — the voice call never posts it).
+	mux.HandleFunc("/router/message", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		logReq("POST /router/message")
+		body, _ := io.ReadAll(r.Body)
+		var posted struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(body, &posted)
+		fg.mu.Lock()
+		fg.routerCalls++
+		fg.append("user", posted.Content)
+		fg.routerPending = true
+		reply := ""
+		if fg.turn < len(fg.replies) {
+			reply = fg.replies[fg.turn]
+			fg.turn++
+		}
+		fg.mu.Unlock()
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			fg.mu.Lock()
+			if reply != "" {
+				fg.append("assistant", reply)
+			}
+			fg.routerPending = false
+			fg.mu.Unlock()
+		}()
+		fmt.Fprint(w, `{"session_id":"conv-router","profile_id":"prof-1","profile_name":"lab","routed_to":"new","reason":"fake laya pick","lane":"laya_profile"}`)
 	})
 
 	// POST /v1/audio/transcriptions — STT proxy shape (H6.2 shape).
@@ -181,6 +237,13 @@ func (fg *fakeForge) TTSCount() int {
 	fg.mu.Lock()
 	defer fg.mu.Unlock()
 	return fg.ttsCalls
+}
+
+// RouterCount returns how many /router/message calls the fake served.
+func (fg *fakeForge) RouterCount() int {
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	return fg.routerCalls
 }
 
 // SynthesizedTexts returns every /speech input in arrival order

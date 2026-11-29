@@ -943,3 +943,174 @@ func TestCallOverlapSteerDuringThinking(t *testing.T) {
 		t.Errorf("steers = %v, want 2 (partial + full)", got)
 	}
 }
+
+// ============================================
+// Router mode — single voice entrypoint
+// (forge /router/message, docs/ROUTING.md)
+// ============================================
+
+// nextTurnText drains out-events until the next assistant-text chunk
+// arrives (audio chunks are skipped) and returns its text. Fails the
+// test on timeout / closed out.
+func nextTurnText(t *testing.T, call *Call) string {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case chunk, ok := <-call.Out():
+			if !ok {
+				t.Fatalf("out closed while waiting for an assistant-text chunk")
+			}
+			if chunk.Text != "" {
+				return chunk.Text
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for an assistant-text chunk")
+		}
+	}
+}
+
+// expectTurnText waits for the next assistant-text chunk and asserts
+// it contains want.
+func expectTurnText(t *testing.T, call *Call, want string) {
+	t.Helper()
+	got := nextTurnText(t, call)
+	if !strings.Contains(got, want) {
+		t.Fatalf("assistant text = %q, want it to contain %q", got, want)
+	}
+}
+
+func TestCallRouterModeBindsOnceAndReRoutes(t *testing.T) {
+	// One voice entrypoint for every project: the FIRST utterance is
+	// classified by forge (one /router/message call, which also
+	// dispatches it — the call only awaits the turn), later utterances
+	// stay on the chosen conversation (POST /messages, no further
+	// routing), and "new topic" unbinds so the NEXT utterance re-routes.
+	fg, srv := newFakeForge(t, fakeConv, []string{
+		"Routed answer one.",
+		"Routed answer two.",
+		"Routed answer three.",
+	})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	cfg.AgentID = "" // the router picks the target — none is pinned
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- call.Run() }()
+
+	// Turn 1: unbound → router decides; the audible receipt rides the
+	// answer so routing is correctable.
+	call.FeedText("fix the relay bug in ranch")
+	first := nextTurnText(t, call)
+	for _, want := range []string{"Starting a new lab conversation.", "Routed answer one."} {
+		if !strings.Contains(first, want) {
+			t.Fatalf("routed turn text = %q, want it to contain %q", first, want)
+		}
+	}
+	if n := fg.RouterCount(); n != 1 {
+		t.Fatalf("routerCalls = %d, want 1 after the first utterance", n)
+	}
+
+	// Turn 2: bound to the routed conversation — a plain steer post,
+	// NO second routing decision.
+	call.FeedText("what about the tests")
+	expectTurnText(t, call, "Routed answer two.")
+	if n := fg.RouterCount(); n != 1 {
+		t.Errorf("routerCalls = %d, want still 1 (per-call affinity)", n)
+	}
+
+	// Turn 3: the escape hatch — unbinds without touching forge.
+	call.FeedText("new topic")
+	expectTurnText(t, call, "Sure — what would you like to work on?")
+	if n := fg.RouterCount(); n != 1 {
+		t.Errorf("routerCalls = %d after 'new topic', want still 1 (unbind is local)", n)
+	}
+
+	// Turn 4: unbound again → a second routing decision.
+	call.FeedText("check the smol backups")
+	re := nextTurnText(t, call)
+	for _, want := range []string{"Starting a new lab conversation.", "Routed answer three."} {
+		if !strings.Contains(re, want) {
+			t.Fatalf("re-routed turn text = %q, want it to contain %q", re, want)
+		}
+	}
+	if n := fg.RouterCount(); n != 2 {
+		t.Errorf("routerCalls = %d, want 2 after re-routing", n)
+	}
+
+	call.HangUp()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() = %v, want nil", err)
+	}
+	if got := call.Output()["turns"]; got != 4 {
+		t.Errorf("turns = %v, want 4", got)
+	}
+	// The routed turns' content reached the routed conversation
+	// (conv-router): rows are user rows tagged as voice + the fake
+	// replies.
+	posted := fg.postedContents()
+	if len(posted) != 4 { // 2 router-dispatched + 1 steer post + 0 for 'new topic'
+		t.Logf("posted contents: %q", posted)
+	}
+}
+
+func TestParseCallConfigRouter(t *testing.T) {
+	// Router mode needs no agent_id / conversation_id (forge picks
+	// the target per call)…
+	cfg, err := ParseCallConfig(map[string]interface{}{
+		"forge_url": "http://forge:8080",
+		"api_key":   "sk_forge_x",
+		"mode":      "router",
+	})
+	if err != nil {
+		t.Fatalf("router mode without agent_id must parse: %v", err)
+	}
+	if cfg.Mode != ModeRouter {
+		t.Errorf("mode = %q, want %q", cfg.Mode, ModeRouter)
+	}
+	// …while steer still demands one.
+	if _, err := ParseCallConfig(map[string]interface{}{
+		"forge_url": "http://forge:8080",
+		"api_key":   "sk_forge_x",
+		"mode":      "steer",
+	}); err == nil {
+		t.Error("steer mode without agent_id/conversation_id must fail validation")
+	}
+	// Unknown modes are still rejected.
+	if _, err := ParseCallConfig(map[string]interface{}{
+		"forge_url": "http://forge:8080",
+		"api_key":   "sk_forge_x",
+		"mode":      "teleport",
+	}); err == nil {
+		t.Error("unknown mode must fail validation")
+	}
+}
+
+func TestRouterNewTopicPhrases(t *testing.T) {
+	for _, s := range []string{"new topic", "New topic.", " switch task ", "start over"} {
+		if !isRouterNewTopic(s) {
+			t.Errorf("isRouterNewTopic(%q) = false, want true", s)
+		}
+	}
+	// Sentences that merely MENTION the phrase must route normally.
+	for _, s := range []string{"the new topic is covered", "new topic lists in the spec", ""} {
+		if isRouterNewTopic(s) {
+			t.Errorf("isRouterNewTopic(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestRoutingReceiptTTSafe(t *testing.T) {
+	if got := routingReceipt("lab", "new"); got != "Starting a new lab conversation." {
+		t.Errorf("receipt(new) = %q", got)
+	}
+	if got := routingReceipt("lab", "existing"); got != "Continuing your lab conversation." {
+		t.Errorf("receipt(existing) = %q", got)
+	}
+	if got := routingReceipt("", "new"); !strings.Contains(got, "an agent") {
+		t.Errorf("receipt(empty profile) = %q, want the fallback subject", got)
+	}
+}

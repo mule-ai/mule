@@ -535,7 +535,7 @@ func (c *Call) submitSteer(utterance []byte, partial bool) {
 		c.mu.Lock()
 		c.steers++
 		c.mu.Unlock()
-		if err := c.steerPost(voiceTag(partial) + text); err != nil {
+		if err := c.steerPost(voiceTag(partial)+text, partial); err != nil {
 			c.noteDropped("steer", err)
 		}
 	}()
@@ -558,11 +558,32 @@ func voiceTag(partial bool) string {
 }
 
 // steerPost posts content to the agent's conversation fire-and-forget
-// (no turn wait — the agent is mid-turn).
-func (c *Call) steerPost(content string) error {
+// (no turn wait — the agent is mid-turn). In router mode an unbound
+// call routes the utterance instead (the router dispatches it);
+// partial overlap utterances are dropped while unbound so a half-
+// sentence never picks the conversation — the complete utterance
+// follows through the normal turn path.
+func (c *Call) steerPost(content string, partial bool) error {
 	c.mu.Lock()
 	session := c.sessionID
 	c.mu.Unlock()
+	if session == "" && c.cfg.Mode == ModeRouter {
+		if partial {
+			return nil
+		}
+		rctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
+		defer cancel()
+		route, err := c.client.RouteMessage(rctx, content)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		if c.sessionID == "" {
+			c.sessionID = route.SessionID
+		}
+		c.mu.Unlock()
+		return nil
+	}
 	if session == "" {
 		id, err := c.client.ResolveConversation(c.ctx, c.cfg.AgentID, c.cfg.ConversationID)
 		if err != nil {
@@ -592,6 +613,11 @@ func (c *Call) transcribe(pcm []byte) (string, error) {
 // has no separate mid-turn delivery surface yet); the mode label is
 // kept so the upgrade to a real steer endpoint is config-only.
 func (c *Call) agentTurn(text string) (string, error) {
+	// Router mode: the call has no fixed target — forge's universal
+	// entrypoint picks the conversation (see agentTurnRouter).
+	if c.cfg.Mode == ModeRouter {
+		return c.agentTurnRouter(text)
+	}
 	c.mu.Lock()
 	session := c.sessionID
 	c.mu.Unlock()
@@ -615,40 +641,142 @@ func (c *Call) agentTurn(text string) (string, error) {
 	defer cancel()
 	content := voiceTag(false) + text
 
-	// Audible "heard you, working on it" cue (2026-10-28): a turn's
-	// agent hop can take tens of seconds while the only out-socket
-	// traffic is silence, so callers hang up believing the call died
-	// (phone report: "not getting responses" — every reply had in
-	// fact landed seconds after the hang-up). The cue is a LATENCY
-	// watchdog, not a preamble: a turn that answers inside
-	// VoiceAckMs emits no ack at all, so fast exchanges stay clean.
+	return c.withTurnAck(func() (string, error) {
+		return c.client.PostAndWait(tctx, session, content, c.cfg.TurnTimeout)
+	})
+}
+
+// withTurnAck runs an agent hop under the H6.4 latency watchdog: a
+// turn whose agent hop exceeds VoiceAckMs speaks one short ack line
+// on the out socket so the caller knows the call is alive; turns that
+// answer sooner emit nothing. The cue is a LATENCY watchdog, not a
+// preamble, so fast exchanges stay clean. (Extracted from agentTurn
+// so router-mode turns share the exact cue semantics.)
+func (c *Call) withTurnAck(fn func() (string, error)) (string, error) {
+	if c.cfg.VoiceAckMs <= 0 {
+		return fn()
+	}
+	atomic.StoreInt32(&c.turnInFlight, 1)
 	ackDone := make(chan struct{})
-	if c.cfg.VoiceAckMs > 0 {
-		atomic.StoreInt32(&c.turnInFlight, 1)
-		// LIFO order matters: clear turnInFlight BEFORE closing
-		// ackDone, so a timer that fires in that window finds the
-		// flag already down and stays quiet.
-		defer close(ackDone)
-		defer atomic.StoreInt32(&c.turnInFlight, 0)
-		go func() {
-			timer := time.NewTimer(time.Duration(c.cfg.VoiceAckMs) * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-ackDone:
-				return
-			case <-c.ctx.Done():
-				return
-			case <-timer.C:
-				c.emitAck()
-			}
-		}()
+	// LIFO order matters: clear turnInFlight BEFORE closing
+	// ackDone, so a timer that fires in that window finds the flag
+	// already down and stays quiet.
+	defer close(ackDone)
+	defer atomic.StoreInt32(&c.turnInFlight, 0)
+	go func() {
+		timer := time.NewTimer(time.Duration(c.cfg.VoiceAckMs) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ackDone:
+			return
+		case <-c.ctx.Done():
+			return
+		case <-timer.C:
+			c.emitAck()
+		}
+	}()
+	return fn()
+}
+
+// routerNewTopicPhrases: explicit voice commands that re-open routing
+// mid-call (the escape hatch when the router put the call in the
+// wrong place, or the caller simply changes projects). Exact-match on
+// the trimmed utterance — a sentence merely mentioning a "new topic"
+// must still route normally.
+var routerNewTopicPhrases = []string{
+	"new topic", "switch topic", "new task", "switch task",
+	"different topic", "new conversation", "start over",
+}
+
+func isRouterNewTopic(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	t = strings.Trim(t, " .!?,")
+	for _, p := range routerNewTopicPhrases {
+		if t == p {
+			return true
+		}
+	}
+	return false
+}
+
+// routingReceipt renders forge's routing decision as one short
+// TTS-able sentence so routing is AUDIBLE and therefore correctable
+// ("new topic" on the receipt's heels re-routes the next utterance).
+// No markdown, no emoji — it rides the same TTS voice as the answer.
+func routingReceipt(profileName, routedTo string) string {
+	if profileName == "" || profileName == "unknown" {
+		profileName = "an agent"
+	}
+	if routedTo == "new" {
+		return fmt.Sprintf("Starting a new %s conversation.", profileName)
+	}
+	return fmt.Sprintf("Continuing your %s conversation.", profileName)
+}
+
+// agentTurnRouter is ModeRouter's turn: the first utterance of a call
+// hands the transcript to forge's universal entrypoint
+// (POST /router/message), which classifies it (laya System-One fast
+// lane → embedding reranker → LLM fallback) and DISPATCHES it — the
+// call never re-posts it, it only awaits the turn on the returned
+// session. Once bound, every later turn is a normal steer turn on
+// that session (one routing decision per call, per-conversation
+// affinity); "new topic" unbinds and the next utterance re-routes.
+func (c *Call) agentTurnRouter(text string) (string, error) {
+	c.mu.Lock()
+	c.turns++
+	session := c.sessionID
+	c.mu.Unlock()
+
+	if session != "" && isRouterNewTopic(text) {
+		c.mu.Lock()
+		c.sessionID = ""
+		c.mu.Unlock()
+		return "Sure — what would you like to work on?", nil
 	}
 
-	assistant, err := c.client.PostAndWait(tctx, session, content, c.cfg.TurnTimeout)
+	content := voiceTag(false) + text
+	tctx, cancel := context.WithTimeout(c.ctx, c.cfg.TurnTimeout)
+	defer cancel()
+
+	if session != "" {
+		return c.withTurnAck(func() (string, error) {
+			return c.client.PostAndWait(tctx, session, content, c.cfg.TurnTimeout)
+		})
+	}
+
+	// Unbound call: one routing decision per call. NOTE: the router
+	// already dispatched the user row, so the pre-turn boundary is
+	// "newest message as of now" — the agent's reply lands strictly
+	// later. The tolerated race is a turn that completes before we
+	// read the boundary (sub-second agents do not exist here; a miss
+	// surfaces as a dropped agent hop, same as any failed hop).
+	route, err := c.client.RouteMessage(tctx, content)
 	if err != nil {
 		return "", err
 	}
-	return assistant, nil
+	c.mu.Lock()
+	if c.sessionID == "" {
+		c.sessionID = route.SessionID
+	}
+	session = c.sessionID
+	c.mu.Unlock()
+
+	boundary := 0
+	if lastSeq, seqErr := c.client.LastMessageSeq(tctx, session); seqErr == nil {
+		boundary = lastSeq
+	}
+	receipt := routingReceipt(route.ProfileName, route.RoutedTo)
+	assistant, err := c.withTurnAck(func() (string, error) {
+		return c.client.AwaitTurn(tctx, session, boundary, c.cfg.TurnTimeout)
+	})
+	if err != nil {
+		return "", err
+	}
+	assistant = strings.TrimSpace(assistant)
+	if assistant == "" {
+		return receipt, nil
+	}
+	return receipt + "\n\n" + assistant, nil
 }
 
 // ackPhrases are the short "heard you" lines the out-socket speaks
