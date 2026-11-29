@@ -45,7 +45,7 @@ type CallConfig struct {
 	APIKey            string
 	AgentID           string
 	ConversationID    string
-	Mode              string // "steer" (default), "message"
+	Mode              string // "steer" (default), "message", "router"
 	TTSVoice          string
 	TTSResponseFormat string
 	TTSRate           int
@@ -141,17 +141,30 @@ func ParseCallConfig(cfg map[string]interface{}) (CallConfig, error) {
 	if c.APIKey == "" {
 		errs = append(errs, "api_key is required for voice_call steps")
 	}
-	if c.AgentID == "" && c.ConversationID == "" {
-		errs = append(errs, "either agent_id or conversation_id is required for voice_call steps")
+	if c.Mode != "steer" && c.Mode != "message" && c.Mode != ModeRouter {
+		errs = append(errs, `mode must be "steer", "message", or "router" (fork/follow_up are conversation-management modes, not call utterances)`)
 	}
-	if c.Mode != "steer" && c.Mode != "message" {
-		errs = append(errs, `mode must be "steer" or "message" (fork/follow_up are conversation-management modes, not call utterances)`)
+	// The router mode has no fixed target by design — forge's
+	// universal entrypoint picks the conversation per call — so
+	// agent_id/conversation_id stay optional there (and are ignored
+	// when set).
+	if c.Mode != ModeRouter && c.AgentID == "" && c.ConversationID == "" {
+		errs = append(errs, "either agent_id or conversation_id is required for voice_call steps")
 	}
 	if len(errs) > 0 {
 		return c, fmt.Errorf("invalid voice_call config: %s", strings.Join(errs, "; "))
 	}
 	return c, nil
 }
+
+// ModeRouter is the CallConfig.Mode that turns a voice call into a
+// single universal entrypoint: every call starts UNBOUND, the first
+// utterance goes to forge's POST /router/message (which classifies —
+// laya System-One fast lane → embedding reranker → LLM — and
+// dispatches), and the call binds to the returned session so the
+// rest of the conversation stays there. "new topic" re-opens routing.
+// See docs/ROUTING.md (lab repo).
+const ModeRouter = "router"
 
 func strOr(cfg map[string]interface{}, key string) string {
 	if cfg == nil {

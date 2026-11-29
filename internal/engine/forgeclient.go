@@ -104,6 +104,58 @@ func (f *ForgeClient) PostMessage(ctx context.Context, sessionID, content string
 	return nil
 }
 
+// RouterRoute is forge's universal-entrypoint answer (POST
+// /router/message): which conversation the utterance was dispatched
+// to and how it got there.
+type RouterRoute struct {
+	SessionID   string `json:"session_id"`
+	ProfileID   string `json:"profile_id"`
+	ProfileName string `json:"profile_name"`
+	RoutedTo    string `json:"routed_to"` // "existing" | "new"
+	Reason      string `json:"reason"`
+	Lane        string `json:"lane"` // cache | laya_session | laya_profile | semantic | llm
+}
+
+// RouteMessage hands content to forge's universal entrypoint (POST
+// /router/message). forge classifies the message (laya System-One
+// fast lane → embedding reranker → LLM classifier) and DISPATCHES it
+// fire-and-forget to the target conversation — the message is already
+// posted when this returns; the caller waits for the turn with
+// AwaitTurn, never by re-posting.
+func (f *ForgeClient) RouteMessage(ctx context.Context, content string) (*RouterRoute, error) {
+	var out RouterRoute
+	if err := f.rest.doRequest(ctx, http.MethodPost, "/router/message",
+		map[string]string{"content": content}, &out); err != nil {
+		return nil, fmt.Errorf("failed to route message via forge router: %w", err)
+	}
+	if out.SessionID == "" {
+		return nil, fmt.Errorf("forge router returned no session_id")
+	}
+	return &out, nil
+}
+
+// LastMessageSeq is the session's current high-water message sequence
+// (the pre-turn boundary for AwaitTurn after a router dispatch).
+func (f *ForgeClient) LastMessageSeq(ctx context.Context, sessionID string) (int, error) {
+	return f.rest.lastMessageSeq(ctx, sessionID)
+}
+
+// AwaitTurn waits for a turn that was started by someone ELSE (the
+// router dispatched it — this call never posted the content) and
+// returns the turn's final assistant text. Same SSE wait path as
+// PostAndWait (turn_ended + messages-table fallback), minus the post.
+func (f *ForgeClient) AwaitTurn(ctx context.Context, sessionID string, sinceSeq int, timeout time.Duration) (string, error) {
+	waitSeq, err := f.rest.waitForTurn(ctx, sessionID, sinceSeq, time.Now().Add(timeout))
+	if err != nil {
+		return "", err
+	}
+	assistant, err := f.rest.latestAssistantAfter(ctx, sessionID, waitSeq)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch the routed turn's assistant output for %s: %w", sessionID, err)
+	}
+	return assistant, nil
+}
+
 // Transcribe sends 16 kHz mono s16le PCM bytes wrapped as WAV to forge's
 // STT proxy (POST /v1/audio/transcriptions — the same multipart shape
 // the H6.2 mobile voice input and the forge web UI send) and returns
