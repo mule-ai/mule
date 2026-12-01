@@ -24,6 +24,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -114,6 +115,9 @@ type RouterRoute struct {
 	RoutedTo    string `json:"routed_to"` // "existing" | "new"
 	Reason      string `json:"reason"`
 	Lane        string `json:"lane"` // cache | laya_session | laya_profile | semantic | llm
+	// DecisionID labels the routing_decisions row this verdict landed;
+	// confirming it (ConfirmDecision) is what feeds the laya fit corpus.
+	DecisionID string `json:"decision_id"`
 }
 
 // RouteMessage hands content to forge's universal entrypoint (POST
@@ -132,6 +136,64 @@ func (f *ForgeClient) RouteMessage(ctx context.Context, content string) (*Router
 		return nil, fmt.Errorf("forge router returned no session_id")
 	}
 	return &out, nil
+}
+
+// ConfirmDecision labels a routing decision (POST
+// /router/decision/:id/confirm). This is the ONLY thing that turns
+// router traffic into the laya fit corpus: forge's fit_export.py
+// exports rows where confirmed IS NOT NULL. Fire-and-forget from the
+// voice loop — a lost label must never fail a call.
+func (f *ForgeClient) ConfirmDecision(ctx context.Context, decisionID string, correct bool) error {
+	if decisionID == "" {
+		return nil
+	}
+	path := "/router/decision/" + url.PathEscape(decisionID) + "/confirm"
+	if err := f.rest.doRequest(ctx, http.MethodPost, path,
+		map[string]bool{"correct": correct}, nil); err != nil {
+		return fmt.Errorf("failed to confirm routing decision %s: %w", decisionID, err)
+	}
+	return nil
+}
+
+// ProfileRef is the minimal forge profile shape the voice router needs
+// to resolve a spoken project name to a profile id.
+type ProfileRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ListProfiles fetches the caller-visible profiles (GET /profiles,
+// wrapped {"profiles": […]}). The voice router uses it for the
+// "no, in <project> …" correction grammar.
+func (f *ForgeClient) ListProfiles(ctx context.Context) ([]ProfileRef, error) {
+	var out struct {
+		Profiles []ProfileRef `json:"profiles"`
+	}
+	if err := f.rest.doRequest(ctx, http.MethodGet, "/profiles", nil, &out); err != nil {
+		return nil, fmt.Errorf("failed to list forge profiles: %w", err)
+	}
+	return out.Profiles, nil
+}
+
+// CreateSessionForProfile opens a fresh conversation on a chosen
+// profile (the correction path: the router guessed wrong, the caller
+// pinned the right project). Tolerates both {"id":…} and
+// {"session":{"id":…}} response shapes.
+func (f *ForgeClient) CreateSessionForProfile(ctx context.Context, profileID string) (string, error) {
+	var out map[string]interface{}
+	if err := f.rest.doRequest(ctx, http.MethodPost, "/sessions",
+		map[string]string{"profile_id": profileID}, &out); err != nil {
+		return "", fmt.Errorf("failed to create session on profile %s: %w", profileID, err)
+	}
+	if id, ok := out["id"].(string); ok && id != "" {
+		return id, nil
+	}
+	if s, ok := out["session"].(map[string]interface{}); ok {
+		if id, ok := s["id"].(string); ok && id != "" {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("forge session response carried no id")
 }
 
 // LastMessageSeq is the session's current high-water message sequence

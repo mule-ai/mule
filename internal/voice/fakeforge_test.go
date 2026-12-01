@@ -45,6 +45,12 @@ type fakeForge struct {
 	// matching the real forge's async agent.
 	routerCalls   int
 	routerPending bool
+	// label harvest: POST /router/decision/{id}/confirm records
+	// "id:true|false"; GET /profiles and POST /sessions count the
+	// correction-path hops.
+	confirms       []string
+	profileCalls   int
+	sessionsCreate []string // profile ids of POST /sessions calls
 	// H6.4 test delays: the agent hop and the TTS hop hold their
 	// responses this long (the barge-in / overlap tests need the
 	// turns to be in flight long enough to stream in-frames).
@@ -178,7 +184,52 @@ func newFakeForge(t *testing.T, activeConv string, replies []string) (*fakeForge
 			fg.routerPending = false
 			fg.mu.Unlock()
 		}()
-		fmt.Fprint(w, `{"session_id":"conv-router","profile_id":"prof-1","profile_name":"lab","routed_to":"new","reason":"fake laya pick","lane":"laya_profile"}`)
+		fmt.Fprint(w, `{"session_id":"conv-router","profile_id":"prof-1","profile_name":"lab","routed_to":"new","reason":"fake laya pick","lane":"laya_profile","decision_id":"dec-1"}`)
+	})
+
+	// POST /router/decision/{id}/confirm — the laya fit-corpus label
+	// endpoint (the harvest target of the router-mode tests).
+	mux.HandleFunc("/router/decision/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/confirm") {
+			http.NotFound(w, r)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/router/decision/"), "/confirm")
+		var body struct {
+			Correct bool `json:"correct"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		fg.mu.Lock()
+		fg.confirms = append(fg.confirms, fmt.Sprintf("%s:%v", id, body.Correct))
+		fg.mu.Unlock()
+		fmt.Fprint(w, `{"ok":true}`)
+	})
+
+	// GET /profiles — the correction grammar's name→id resolution.
+	mux.HandleFunc("/profiles", func(w http.ResponseWriter, r *http.Request) {
+		fg.mu.Lock()
+		fg.profileCalls++
+		fg.mu.Unlock()
+		fmt.Fprint(w, `{"profiles":[{"id":"prof-lab","name":"lab"},{"id":"prof-visalgo","name":"visalgo"},{"id":"prof-mr","name":"message-router"}]}`)
+	})
+
+	// POST /sessions — the correction rebind (fresh conversation on a
+	// caller-pinned profile).
+	mux.HandleFunc("/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			ProfileID string `json:"profile_id"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		fg.mu.Lock()
+		fg.sessionsCreate = append(fg.sessionsCreate, body.ProfileID)
+		fg.mu.Unlock()
+		fmt.Fprint(w, `{"id":"conv-pinned"}`)
 	})
 
 	// POST /v1/audio/transcriptions — STT proxy shape (H6.2 shape).
@@ -244,6 +295,34 @@ func (fg *fakeForge) RouterCount() int {
 	fg.mu.Lock()
 	defer fg.mu.Unlock()
 	return fg.routerCalls
+}
+
+// Confirms returns the recorded routing labels as "id:true|false".
+func (fg *fakeForge) Confirms() []string {
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	return append([]string(nil), fg.confirms...)
+}
+
+// SessionsCreated returns the profile ids of correction rebinds.
+func (fg *fakeForge) SessionsCreated() []string {
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	return append([]string(nil), fg.sessionsCreate...)
+}
+
+// waitForConfirms polls until n labels landed (the confirm hop is a
+// background goroutine — fire-and-forget by design).
+func (fg *fakeForge) waitForConfirms(t *testing.T, n int) []string {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if c := fg.Confirms(); len(c) >= n {
+			return c
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("after 2s only %d routing confirms landed, want %d", len(fg.Confirms()), n)
+	return nil
 }
 
 // SynthesizedTexts returns every /speech input in arrival order

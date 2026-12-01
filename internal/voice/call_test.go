@@ -1057,6 +1057,159 @@ func TestCallRouterModeBindsOnceAndReRoutes(t *testing.T) {
 	}
 }
 
+// — routing-label harvest (the laya fit-corpus stream) ————————————
+
+func TestCallRouterContinuationLabelsCorrect(t *testing.T) {
+	// Continuing the routed conversation IS the verdict: the pending
+	// decision must be confirmed correct (exactly once) without the
+	// caller saying anything about the routing.
+	fg, srv := newFakeForge(t, fakeConv, []string{"A1.", "A2.", "A3."})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = call.Run() }()
+
+	call.FeedText("check the backups")
+	nextTurnText(t, call) // routed turn (receipt + A1)
+	if c := fg.Confirms(); len(c) != 0 {
+		t.Fatalf("confirms = %v, want none before the caller continues", c)
+	}
+
+	call.FeedText("and the logs too")
+	expectTurnText(t, call, "A2.")
+	if got := fg.waitForConfirms(t, 1); got[0] != "dec-1:true" {
+		t.Fatalf("confirms = %v, want [dec-1:true]", got)
+	}
+
+	// A third turn must NOT re-label (idempotent once-per-decision).
+	call.FeedText("one more thing")
+	expectTurnText(t, call, "A3.")
+	time.Sleep(150 * time.Millisecond)
+	if c := fg.Confirms(); len(c) != 1 {
+		t.Fatalf("confirms = %v, want exactly 1 (idempotent labeling)", c)
+	}
+	call.HangUp()
+}
+
+func TestCallRouterNewTopicLabelsWrong(t *testing.T) {
+	// Abandoning the routed session without engaging it = the router
+	// picked wrong: label false, locally, no second routing decision.
+	fg, srv := newFakeForge(t, fakeConv, []string{"A1."})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = call.Run() }()
+
+	call.FeedText("sort out the dns records")
+	nextTurnText(t, call)
+	call.FeedText("new topic")
+	expectTurnText(t, call, "Sure — what would you like to work on?")
+	if got := fg.waitForConfirms(t, 1); got[0] != "dec-1:false" {
+		t.Fatalf("confirms = %v, want [dec-1:false]", got)
+	}
+	if n := fg.RouterCount(); n != 1 {
+		t.Errorf("routerCalls = %d, want 1 (unbind is local)", n)
+	}
+	call.HangUp()
+}
+
+func TestCallRouterAffirmLabelsCorrect(t *testing.T) {
+	fg, srv := newFakeForge(t, fakeConv, []string{"A1.", "A2."})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = call.Run() }()
+
+	call.FeedText("summarize the open issues")
+	nextTurnText(t, call)
+	call.FeedText("yes")
+	expectTurnText(t, call, "Great — I'll keep working there.")
+	if got := fg.waitForConfirms(t, 1); got[0] != "dec-1:true" {
+		t.Fatalf("confirms = %v, want [dec-1:true]", got)
+	}
+	// The conversation keeps flowing after an explicit confirm.
+	call.FeedText("now draft the fix")
+	expectTurnText(t, call, "A2.")
+	call.HangUp()
+}
+
+func TestCallRouterExplicitWrongRebindsPinnedProfile(t *testing.T) {
+	// "no, in visalgo <request>" = label false + deterministic pin:
+	// fresh session on the NAMED profile (no second router call), the
+	// request reposted with the correction lead-in stripped.
+	fg, srv := newFakeForge(t, fakeConv, []string{"A1.", "A2."})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = call.Run() }()
+
+	call.FeedText("train the model on the new universe")
+	nextTurnText(t, call)
+	call.FeedText("no, in visalgo train the model on the new universe")
+	expectTurnText(t, call, "Sorry — moving that to visalgo.")
+	if got := fg.waitForConfirms(t, 1); got[0] != "dec-1:false" {
+		t.Fatalf("confirms = %v, want [dec-1:false]", got)
+	}
+	if s := fg.SessionsCreated(); len(s) != 1 || s[0] != "prof-visalgo" {
+		t.Fatalf("sessions created on %v, want [prof-visalgo]", s)
+	}
+	if n := fg.RouterCount(); n != 1 {
+		t.Errorf("routerCalls = %d, want 1 (correction bypasses the router)", n)
+	}
+	// The reposted row dropped the "no, in visalgo" lead-in.
+	var sawStripped bool
+	for _, c := range fg.postedContents() {
+		if strings.Contains(c, "train the model on the new universe") &&
+			!strings.Contains(strings.ToLower(c), "no, in") {
+			sawStripped = true
+		}
+	}
+	if !sawStripped {
+		t.Errorf("reposted contents = %q, want the stripped request", fg.postedContents())
+	}
+	call.HangUp()
+}
+
+func TestCallRouterSplitCorrectionSecondUtteranceNamesProject(t *testing.T) {
+	// Split form: "wrong project" … "visalgo" — the question turn is
+	// answered by the caller, and the remembered request re-runs on
+	// the pinned profile.
+	fg, srv := newFakeForge(t, fakeConv, []string{"A1.", "A2."})
+	cfg := testCfg(srv.URL)
+	cfg.Mode = ModeRouter
+	call, err := NewCall(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = call.Run() }()
+
+	call.FeedText("sweep the dataset for duplicates")
+	nextTurnText(t, call)
+	call.FeedText("wrong project")
+	expectTurnText(t, call, "Which project should I take that to?")
+	call.FeedText("visalgo")
+	expectTurnText(t, call, "Sorry — moving that to visalgo.")
+	if got := fg.waitForConfirms(t, 1); got[0] != "dec-1:false" {
+		t.Fatalf("confirms = %v, want [dec-1:false]", got)
+	}
+	if s := fg.SessionsCreated(); len(s) != 1 || s[0] != "prof-visalgo" {
+		t.Fatalf("sessions created on %v, want [prof-visalgo]", s)
+	}
+	call.HangUp()
+}
+
 func TestParseCallConfigRouter(t *testing.T) {
 	// Router mode needs no agent_id / conversation_id (forge picks
 	// the target per call)…

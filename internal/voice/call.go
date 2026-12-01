@@ -97,12 +97,21 @@ type Call struct {
 	// flight; run after the turn (Run-goroutine only).
 	pendingTexts []string
 	sessionID    string // mu-guarded (steer goroutines read it)
-	turns        int    // mu-guarded
-	bargeIns     int    // mu-guarded
-	steers       int    // mu-guarded: overlap utterances submitted mid-turn
-	outDropped   int64  // atomic: out events dropped (slow client / flush)
-	dropped      []string
-	outOpen      int32 // 1 while the out-socket handler is draining
+	// Router-label harvest (mu-guarded). One routing decision per call
+	// (docs/ROUTING.md): the caller's next move labels it — continuing
+	// the session = correct, "new topic"/"wrong project" = wrong, a
+	// bare "yes"/"wrong" = explicit verdict. Only LABELED rows reach
+	// forge's laya fit corpus (routing_decisions.confirmed).
+	decisionID      string
+	decisionLabeled bool
+	awaitingPick    bool   // "wrong project" heard; next utterance names the project
+	rejectedText    string // utterance to re-post once the correction lands
+	turns           int    // mu-guarded
+	bargeIns        int    // mu-guarded
+	steers          int    // mu-guarded: overlap utterances submitted mid-turn
+	outDropped      int64  // atomic: out events dropped (slow client / flush)
+	dropped         []string
+	outOpen         int32 // 1 while the out-socket handler is draining
 	// turnInFlight is 1 while an agent turn is awaited; the ack
 	// watchdog re-checks it before emitting so a turn that lands at
 	// the same moment the timer fires cannot speak a stale
@@ -713,6 +722,157 @@ func routingReceipt(profileName, routedTo string) string {
 	return fmt.Sprintf("Continuing your %s conversation.", profileName)
 }
 
+// — Router-label harvest ————————————————————————————————
+
+// routerAffirms / routerRejects are the exact-utterance verdict
+// vocabulary checked against a pending routing receipt. Exact match
+// (not prefix) for affirmatives so "yes and also add a test" still
+// flows to the agent as work.
+var (
+	routerAffirms = map[string]bool{
+		"yes": true, "right": true, "correct": true, "yep": true, "yeah": true,
+		"that's right": true, "thats right": true, "exactly": true, "good": true,
+	}
+	routerRejectPrefixes = []string{
+		"wrong", "not that", "not the", "no,", "no ", "nope", "that's wrong",
+		"thats wrong", "wrong project", "not there",
+	}
+)
+
+func normalizeIntent(text string) string {
+	t := strings.ToLower(strings.TrimSpace(text))
+	return strings.Trim(t, " .!?,")
+}
+
+func isRouterAffirm(text string) bool { return routerAffirms[normalizeIntent(text)] }
+
+func isRouterReject(text string) bool {
+	t := normalizeIntent(text)
+	for _, p := range routerRejectPrefixes {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchProfileName resolves a spoken project reference to a profile
+// id by longest name-substring match ("in the lab repo" → lab).
+func matchProfileName(text string, profiles []engine.ProfileRef) (string, string, bool) {
+	t := normalizeIntent(text)
+	bestID, bestName, bestLen := "", "", -1
+	for _, p := range profiles {
+		n := strings.ToLower(strings.TrimSpace(p.Name))
+		if n == "" || n == "message-router" {
+			continue
+		}
+		if strings.Contains(t, n) && len(n) > bestLen {
+			bestID, bestName, bestLen = p.ID, p.Name, len(n)
+		}
+	}
+	return bestID, bestName, bestLen >= 0
+}
+
+// stripCorrection removes the rejection lead-in from a corrected
+// utterance so the agent sees the request, not the correction: "no,
+// in visalgo retrain xgboost" → "retrain xgboost". Falls back to the
+// original text when no " in " pin is present.
+func stripCorrection(text string) string {
+	lower := strings.ToLower(text)
+	if i := strings.Index(lower, " in "); i > 0 {
+		return strings.TrimSpace(text[i+len(" in "):])
+	}
+	return strings.TrimSpace(text)
+}
+
+// hasPendingDecision reports an unlabeled routing decision awaiting
+// the caller's verdict.
+func (c *Call) hasPendingDecision() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.decisionID != "" && !c.decisionLabeled
+}
+
+// noteRoute records the call's fresh routing decision (unlabeled).
+func (c *Call) noteRoute(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.decisionID, c.decisionLabeled, c.awaitingPick, c.rejectedText = id, false, false, ""
+}
+
+// labelDecision confirms the pending decision exactly once, off the
+// call's clock (WithoutCancel: a hangup must not eat the label).
+func (c *Call) labelDecision(correct bool) {
+	c.mu.Lock()
+	id := c.decisionID
+	if id == "" || c.decisionLabeled {
+		c.mu.Unlock()
+		return
+	}
+	c.decisionLabeled = true
+	c.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 10*time.Second)
+		defer cancel()
+		if err := c.client.ConfirmDecision(ctx, id, correct); err != nil {
+			c.noteDropped("routing-confirm", err)
+		}
+	}()
+}
+
+// takeAwaitingPick consumes the pending "which project?" question.
+func (c *Call) takeAwaitingPick() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.awaitingPick
+	c.awaitingPick = false
+	return v
+}
+
+func (c *Call) askWhichProject(utterance string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.awaitingPick = true
+	if c.rejectedText == "" && utterance != "" {
+		c.rejectedText = utterance
+	}
+}
+
+func (c *Call) takeRejected() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.rejectedText
+	c.rejectedText = ""
+	return v
+}
+
+// rebindCorrected opens a session on the caller-pinned profile and
+// runs the (rejected) utterance there — the correction loop's other
+// half: label wrong + immediately do the right thing.
+func (c *Call) rebindCorrected(tctx context.Context, profileID, profileName, content string) (string, error) {
+	sid, err := c.client.CreateSessionForProfile(tctx, profileID)
+	if err != nil {
+		return "", err
+	}
+	if err := c.client.PostMessage(tctx, sid, content); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	c.sessionID = sid
+	c.mu.Unlock()
+	assistant, err := c.withTurnAck(func() (string, error) {
+		return c.client.AwaitTurn(tctx, sid, 0, c.cfg.TurnTimeout)
+	})
+	if err != nil {
+		return "", err
+	}
+	receipt := fmt.Sprintf("Sorry — moving that to %s.", profileName)
+	if assistant = strings.TrimSpace(assistant); assistant == "" {
+		return receipt, nil
+	}
+	return receipt + "\n\n" + assistant, nil
+}
+
 // agentTurnRouter is ModeRouter's turn: the first utterance of a call
 // hands the transcript to forge's universal entrypoint
 // (POST /router/message), which classifies it (laya System-One fast
@@ -727,7 +887,50 @@ func (c *Call) agentTurnRouter(text string) (string, error) {
 	session := c.sessionID
 	c.mu.Unlock()
 
+	// — explicit verdict on the routing receipt (before any of it is
+	// treated as work: "wrong" is about the ROUTER, not the task) —
+	if c.hasPendingDecision() {
+		if isRouterAffirm(text) {
+			c.labelDecision(true)
+			return "Great — I'll keep working there.", nil
+		}
+		if isRouterReject(text) {
+			c.labelDecision(false)
+			if profiles, perr := c.client.ListProfiles(c.ctx); perr == nil {
+				if pid, pname, ok := matchProfileName(text, profiles); ok {
+					c.mu.Lock()
+					c.sessionID = ""
+					c.mu.Unlock()
+					return c.rebindCorrected(c.ctx, pid, pname, voiceTag(false)+stripCorrection(text))
+				}
+			}
+			c.askWhichProject(text)
+			return "Which project should I take that to?", nil
+		}
+	}
+
+	// — second half of a split correction: "wrong project" … "lab" —
+	if c.takeAwaitingPick() {
+		if profiles, perr := c.client.ListProfiles(c.ctx); perr == nil {
+			if pid, pname, ok := matchProfileName(text, profiles); ok {
+				rejected := c.takeRejected()
+				if rejected == "" {
+					rejected = text
+				}
+				c.mu.Lock()
+				c.sessionID = ""
+				c.mu.Unlock()
+				return c.rebindCorrected(c.ctx, pid, pname, voiceTag(false)+rejected)
+			}
+		}
+		c.askWhichProject(text)
+		return "I couldn't find that project — which one?", nil
+	}
+
 	if session != "" && isRouterNewTopic(text) {
+		// Abandoning the routed session before engaging it is a
+		// routing rejection — that's a label, not just a re-route.
+		c.labelDecision(false)
 		c.mu.Lock()
 		c.sessionID = ""
 		c.mu.Unlock()
@@ -739,6 +942,9 @@ func (c *Call) agentTurnRouter(text string) (string, error) {
 	defer cancel()
 
 	if session != "" {
+		// Continuing the routed conversation = the caller accepted the
+		// routing. Label it before doing the work (idempotent).
+		c.labelDecision(true)
 		return c.withTurnAck(func() (string, error) {
 			return c.client.PostAndWait(tctx, session, content, c.cfg.TurnTimeout)
 		})
@@ -754,6 +960,7 @@ func (c *Call) agentTurnRouter(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.noteRoute(route.DecisionID)
 	c.mu.Lock()
 	if c.sessionID == "" {
 		c.sessionID = route.SessionID
@@ -766,6 +973,10 @@ func (c *Call) agentTurnRouter(text string) (string, error) {
 		boundary = lastSeq
 	}
 	receipt := routingReceipt(route.ProfileName, route.RoutedTo)
+	if route.DecisionID != "" {
+		// One audible hint per routed turn: corrections are labels.
+		receipt += " Say \"wrong\" if that's the wrong project."
+	}
 	assistant, err := c.withTurnAck(func() (string, error) {
 		return c.client.AwaitTurn(tctx, session, boundary, c.cfg.TurnTimeout)
 	})
