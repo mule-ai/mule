@@ -155,6 +155,33 @@ func (f *ForgeClient) ConfirmDecision(ctx context.Context, decisionID string, co
 	return nil
 }
 
+// AskResult is forge's POST /router/ask (quick chat) response: the
+// ask-class answer — routed to a project, answered with one tool-less
+// completion, no session created — plus the routing_decisions row id
+// for the 👍/👎 confirm loop.
+type AskResult struct {
+	Answer      string `json:"answer"`
+	ProfileName string `json:"profile_name"`
+	Lane        string `json:"lane"`
+	DecisionID  string `json:"decision_id"`
+}
+
+// Ask runs a quick-chat question through the forge message router
+// (POST /router/ask). Like RouteMessage it is the router's decision
+// path; unlike RouteMessage it creates no session — the answer comes
+// back inline. The optional 👍/👎 lands via ConfirmDecision.
+func (f *ForgeClient) Ask(ctx context.Context, content string) (*AskResult, error) {
+	var out AskResult
+	if err := f.rest.doRequest(ctx, http.MethodPost, "/router/ask",
+		map[string]string{"content": content}, &out); err != nil {
+		return nil, fmt.Errorf("quick chat failed via forge router: %w", err)
+	}
+	if out.Answer == "" {
+		return nil, fmt.Errorf("forge router returned no answer")
+	}
+	return &out, nil
+}
+
 // ProfileRef is the minimal forge profile shape the voice router needs
 // to resolve a spoken project name to a profile id.
 type ProfileRef struct {

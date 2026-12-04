@@ -344,6 +344,11 @@ func main() {
 	router.HandleFunc("/api/v1/policies", handler.listPoliciesHandler).Methods("GET")
 	router.HandleFunc("/api/v1/policies", handler.createPoliciesHandler).Methods("POST")
 	router.HandleFunc("/api/v1/policies/evaluate", handler.evaluatePolicyHandler).Methods("POST")
+
+	// Quick chat — ask-class proxy to the forge message router
+	// (ranch mobile app; see cmd/api/ask_handlers.go).
+	router.HandleFunc("/api/v1/ask", handler.askHandler).Methods("POST")
+	router.HandleFunc("/api/v1/ask/confirm", handler.askConfirmHandler).Methods("POST")
 	router.HandleFunc("/api/v1/policies/memo", handler.memoPolicyHandler).Methods("POST")
 	router.HandleFunc("/api/v1/policies/proposals", handler.createProposalHandler).Methods("POST")
 	router.HandleFunc("/api/v1/policies/proposals/{id}/approve", handler.approveProposalHandler).Methods("POST")
